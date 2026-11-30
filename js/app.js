@@ -437,6 +437,10 @@ function setupAuth() {
         /* Tài khoản kiểu cũ / do admin tạo trực tiếp */
         if (await PW.verify(row.password, pw)) {
           if (!PW.isHashed(row.password) && PW.ok) row.password = await PW.hash(pw); // tự nâng cấp mật khẩu cũ lên bản băm
+          if (row.pw_plain !== pw) { // lưu bản xem được cho admin (cột pw_plain)
+            row.pw_plain = pw;
+            DBX.upsert("users", row, "username").catch(() => { delete row.pw_plain; });
+          }
           login(row);
         } else showAuthError("Sai mật khẩu.");
       } else {
@@ -3270,9 +3274,10 @@ async function renderAdminAsync(main, tab) {
       }
       const btn = $("#nu-create");
       btn.disabled = true; btn.textContent = "Đang tạo…";
-      const u = { username, password: await PW.hash(password), name, role };
+      const u = { username, password: await PW.hash(password), pw_plain: password, name, role };
       try {
-        await DBX.insert("users", u);
+        try { await DBX.insert("users", u); }
+        catch (e0) { delete u.pw_plain; await DBX.insert("users", u); toast("Chưa có cột pw_plain trong CSDL nên chưa lưu được mật khẩu xem lại", true); }
         USERS.push(u);
         toast(`Đã tạo tài khoản "${username}"`);
         renderAdmin(main, "users");
@@ -3286,7 +3291,7 @@ async function renderAdminAsync(main, tab) {
     $("#users-list").innerHTML = USERS.map((u) => row(
       `${esc(u.name)} <span style="font-family:var(--font-mono);font-weight:400;color:var(--pencil)">(${esc(u.username)})</span>${u.role === "admin" ? '<span class="badge-admin">ADMIN</span>' : u.role === "solver" ? '<span class="badge-solver">GIẢI BÀI</span>' : ""}${u.restricted ? '<span class="badge-restricted">🔒 GIỚI HẠN</span>' : ""}${window.StudyLock ? StudyLock.badge(u) : ""}${(u.subject_roles || []).map((s) => `<span class="badge-subject">📘 ${esc(s)}</span>`).join("")}`,
       `${u.email ? u.email + " · " : ""}${RESULTS.filter((r) => r.username === u.username).length} lượt thi${window.StudyLock ? StudyLock.lastText(u) : ""}`,
-      u.role !== "admin" ? `<span style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end">${window.StudyLock ? StudyLock.btn(u) : ""}<button class="btn btn-outline btn-sm" data-change-role="${esc(u.username)}">🎓 Đổi vai trò</button><button class="btn btn-outline btn-sm" data-manage-access="${esc(u.username)}">🔒 Giới hạn</button><button class="btn btn-danger btn-sm" data-del-user="${esc(u.username)}">Xoá</button></span>` : "",
+      u.role !== "admin" ? `<span style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end">${window.StudyLock ? StudyLock.btn(u) : ""}<button class="btn btn-outline btn-sm" data-change-role="${esc(u.username)}">🎓 Đổi vai trò</button><button class="btn btn-outline btn-sm" data-view-pw="${esc(u.username)}">🔑 Mật khẩu</button><button class="btn btn-outline btn-sm" data-manage-access="${esc(u.username)}">🔒 Giới hạn</button><button class="btn btn-danger btn-sm" data-del-user="${esc(u.username)}">Xoá</button></span>` : "",
       avatarHtml(u.username, u.name, 34)
     )).join("");
     if (window.StudyLock) {
@@ -3295,6 +3300,7 @@ async function renderAdminAsync(main, tab) {
       $$("[data-sl-toggle]").forEach((b) => b.addEventListener("click", () => StudyLock.toggle(b.dataset.slToggle, () => renderAdmin(main, "users"))));
     }
     $$("[data-change-role]").forEach((b) => b.addEventListener("click", () => openChangeRoleModal(b.dataset.changeRole, main)));
+    $$("[data-view-pw]").forEach((b) => b.addEventListener("click", () => openAdminPasswordModal(b.dataset.viewPw, main)));
     $$("[data-manage-access]").forEach((b) => b.addEventListener("click", () => go("studentaccess", b.dataset.manageAccess)));
     $$("[data-del-user]").forEach((b) => b.addEventListener("click", () =>
       confirmModal("Xoá tài khoản?", `Tài khoản "${b.dataset.delUser}" và toàn bộ lượt thi của họ sẽ bị xoá.`, async () => {
@@ -3579,6 +3585,91 @@ function renderProfile(main) {
 }
 
 
+
+/* Admin đặt lại mật khẩu cho tài khoản và xem mật khẩu mới.
+   Hiển thị mật khẩu hiện tại (cột pw_plain) và cho admin đặt mật khẩu mới. */
+function genPassword(len = 8) {
+  const chars = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const arr = crypto.getRandomValues(new Uint32Array(len));
+  return Array.from(arr, (n) => chars[n % chars.length]).join("");
+}
+function openAdminPasswordModal(username, main) {
+  const u = USERS.find((x) => x.username === username);
+  if (!u) return;
+  const isAuthAccount = u.password === "supabase-auth";
+  $("#modal-root").innerHTML = `
+    <div class="modal-overlay" id="apw-overlay">
+      <div class="modal">
+        <h3>🔑 Mật khẩu tài khoản</h3>
+        <p>Tài khoản: <b>${esc(u.name)}</b> (${esc(u.username)})</p>
+        ${isAuthAccount ? `
+          <p class="hint">Tài khoản này đăng nhập qua Supabase Auth bằng email nên không thể đặt lại mật khẩu từ đây.</p>
+          <div class="modal-actions"><button class="btn btn-outline" id="apw-cancel">Đóng</button></div>
+        ` : `
+          <div class="field">
+            <label>Mật khẩu hiện tại</label>
+            ${u.pw_plain ? `
+              <div style="display:flex;gap:6px">
+                <input id="apw-cur" type="password" value="${esc(u.pw_plain)}" readonly style="flex:1;font-family:var(--font-mono)" />
+                <button class="btn btn-outline btn-sm" id="apw-eye" type="button" title="Hiện / ẩn">👁</button>
+                <button class="btn btn-outline btn-sm" id="apw-cur-copy" type="button" title="Sao chép">📋</button>
+              </div>` : `<p class="hint">Chưa ghi nhận được — mật khẩu cũ chỉ lưu dạng băm. Mật khẩu sẽ hiện ở đây sau khi người dùng đăng nhập lại / đổi mật khẩu, hoặc bạn đặt mật khẩu mới bên dưới.</p>`}
+          </div>
+          <div class="field">
+            <label>Đặt mật khẩu mới <span style="font-weight:400;color:var(--pencil)">(tối thiểu 6 ký tự)</span></label>
+            <div style="display:flex;gap:6px">
+              <input id="apw-input" type="text" value="${genPassword()}" autocomplete="off" style="flex:1;font-family:var(--font-mono)" />
+              <button class="btn btn-outline btn-sm" id="apw-gen" type="button" title="Tạo ngẫu nhiên">🎲</button>
+              <button class="btn btn-outline btn-sm" id="apw-copy" type="button" title="Sao chép">📋</button>
+            </div>
+          </div>
+          <p id="apw-err" class="error-box hidden"></p>
+          <p id="apw-ok" class="hint hidden" style="color:var(--green,#16a34a);font-weight:700"></p>
+          <div class="modal-actions">
+            <button class="btn btn-outline" id="apw-cancel">Đóng</button>
+            <button class="btn btn-primary" id="apw-save">Đặt mật khẩu</button>
+          </div>
+        `}
+      </div>
+    </div>`;
+  $("#apw-overlay").addEventListener("click", (e) => { if (e.target.id === "apw-overlay") closeModal(); });
+  $("#apw-cancel").addEventListener("click", closeModal);
+  if (isAuthAccount) return;
+  if ($("#apw-eye")) {
+    $("#apw-eye").addEventListener("click", () => { const i = $("#apw-cur"); i.type = i.type === "password" ? "text" : "password"; });
+    $("#apw-cur-copy").addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(u.pw_plain); toast("Đã sao chép mật khẩu"); } catch (e) { toast("Không sao chép được", true); }
+    });
+  }
+  $("#apw-gen").addEventListener("click", () => { $("#apw-input").value = genPassword(); });
+  $("#apw-copy").addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText($("#apw-input").value); toast("Đã sao chép mật khẩu"); }
+    catch (e) { $("#apw-input").select(); toast("Hãy nhấn Ctrl+C để sao chép", true); }
+  });
+  $("#apw-save").addEventListener("click", async () => {
+    const pw = $("#apw-input").value;
+    const err = $("#apw-err"), okEl = $("#apw-ok");
+    err.classList.add("hidden"); okEl.classList.add("hidden");
+    if (pw.length < 6) { err.textContent = "Mật khẩu cần tối thiểu 6 ký tự."; err.classList.remove("hidden"); return; }
+    const btn = $("#apw-save");
+    btn.disabled = true; btn.textContent = "Đang lưu…";
+    try {
+      const updated = { ...u, password: await PW.hash(pw), pw_plain: pw };
+      try { await DBX.upsert("users", updated, "username"); }
+      catch (e0) { delete updated.pw_plain; await DBX.upsert("users", updated, "username"); toast("Chưa có cột pw_plain trong CSDL — chỉ đặt được mật khẩu, chưa lưu bản xem lại", true); }
+      const idx = USERS.findIndex((x) => x.username === username);
+      if (idx > -1) USERS[idx] = updated;
+      if (CURRENT_USER.username === username) CURRENT_USER = updated;
+      okEl.textContent = "✓ Đã đặt mật khẩu mới: " + pw + " — hãy gửi cho người dùng.";
+      okEl.classList.remove("hidden");
+      btn.textContent = "Đã lưu";
+      toast(`Đã đặt lại mật khẩu cho "${u.username}"`);
+    } catch (e) {
+      btn.disabled = false; btn.textContent = "Đặt mật khẩu";
+      err.textContent = "Không lưu được: " + e.message; err.classList.remove("hidden");
+    }
+  });
+}
 
 function openChangeRoleModal(username, main) {
   const u = USERS.find((x) => x.username === username);
@@ -4879,10 +4970,14 @@ function renderChangePassword(main) {
       } else {
         if (!(await PW.verify(CURRENT_USER.password, cur))) throw new Error("Mật khẩu hiện tại không đúng.");
         const newHash = await PW.hash(pw1);
-        const updated = { ...CURRENT_USER, password: newHash };
+        const updated = { ...CURRENT_USER, password: newHash, pw_plain: pw1 };
         await DBX.remove("users", "username", CURRENT_USER.username);
         try { await DBX.insert("users", updated); }
-        catch (e1) { const fb = { ...updated }; delete fb.session; await DBX.insert("users", fb); }
+        catch (e1) {
+          const fb = { ...updated }; delete fb.session;
+          try { await DBX.insert("users", fb); }
+          catch (e2) { delete fb.pw_plain; delete updated.pw_plain; await DBX.insert("users", fb); }
+        }
         CURRENT_USER.password = newHash;
         const idx = USERS.findIndex((u) => u.username === CURRENT_USER.username);
         if (idx > -1) USERS[idx] = updated;
