@@ -437,10 +437,8 @@ function setupAuth() {
         /* Tài khoản kiểu cũ / do admin tạo trực tiếp */
         if (await PW.verify(row.password, pw)) {
           if (!PW.isHashed(row.password) && PW.ok) row.password = await PW.hash(pw); // tự nâng cấp mật khẩu cũ lên bản băm
-          if (row.pw_plain !== pw) { // lưu bản xem được cho admin (cột pw_plain)
-            row.pw_plain = pw;
-            DBX.upsert("users", row, "username").catch(() => { delete row.pw_plain; });
-          }
+          SESSION_PW = pw;
+          if (DBX.remote) pwApi({ action: "remember", username: row.username, password: pw }).catch(() => {});
           login(row);
         } else showAuthError("Sai mật khẩu.");
       } else {
@@ -3274,10 +3272,15 @@ async function renderAdminAsync(main, tab) {
       }
       const btn = $("#nu-create");
       btn.disabled = true; btn.textContent = "Đang tạo…";
-      const u = { username, password: await PW.hash(password), pw_plain: password, name, role };
+      const u = { username, password: await PW.hash(password), name, role };
       try {
-        try { await DBX.insert("users", u); }
-        catch (e0) { delete u.pw_plain; await DBX.insert("users", u); toast("Chưa có cột pw_plain trong CSDL nên chưa lưu được mật khẩu xem lại", true); }
+        await DBX.insert("users", u);
+        if (DBX.remote) {
+          try {
+            const mp = await myPw();
+            if (mp) await pwApi({ action: "set", username: CURRENT_USER.username, password: mp, target: username, newPassword: password });
+          } catch (e0) { SESSION_PW = null; toast("Đã tạo tài khoản nhưng chưa lưu được mật khẩu xem lại: " + e0.message, true); }
+        }
         USERS.push(u);
         toast(`Đã tạo tài khoản "${username}"`);
         renderAdmin(main, "users");
@@ -3306,6 +3309,7 @@ async function renderAdminAsync(main, tab) {
       confirmModal("Xoá tài khoản?", `Tài khoản "${b.dataset.delUser}" và toàn bộ lượt thi của họ sẽ bị xoá.`, async () => {
         try {
           await DBX.remove("users", "username", b.dataset.delUser);
+          if (DBX.remote && SESSION_PW) pwApi({ action: "delete", username: CURRENT_USER.username, password: SESSION_PW, target: b.dataset.delUser }).catch(() => {});
           await DBX.remove("results", "username", b.dataset.delUser);
           try { await DBX.remove("progress", "username", b.dataset.delUser); PROGRESS = PROGRESS.filter((p) => p.username !== b.dataset.delUser); } catch (e2) {}
           USERS = USERS.filter((u) => u.username !== b.dataset.delUser);
@@ -3586,59 +3590,99 @@ function renderProfile(main) {
 
 
 
-/* Admin đặt lại mật khẩu cho tài khoản và xem mật khẩu mới.
-   Hiển thị mật khẩu hiện tại (cột pw_plain) và cho admin đặt mật khẩu mới. */
+/* ---------- Xem / đặt mật khẩu (qua hàm pw_api trong CSDL, bảng user_secrets không mở cho trình duyệt) ---------- */
+let SESSION_PW = null; // mật khẩu của người đang đăng nhập — chỉ giữ trong bộ nhớ, mất khi tải lại trang
+async function pwApi(body) {
+  const r = await fetch(CONFIG.SUPABASE_URL.replace(/\/+$/, "") + "/rest/v1/rpc/pw_api", {
+    method: "POST",
+    headers: { apikey: CONFIG.SUPABASE_ANON_KEY, Authorization: "Bearer " + CONFIG.SUPABASE_ANON_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ p_action: body.action, p_username: body.username, p_password: body.password, p_target: body.target ?? null, p_new: body.newPassword ?? null }),
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.message || "HTTP " + r.status);
+  return j;
+}
+function askMyPassword() {
+  return new Promise((resolve) => {
+    $("#modal-root").innerHTML = `
+      <div class="modal-overlay" id="mp-overlay">
+        <div class="modal">
+          <h3>🔐 Xác nhận quản trị viên</h3>
+          <p class="hint" style="margin-bottom:10px">Nhập mật khẩu của bạn để tiếp tục.</p>
+          <div class="field"><input id="mp-input" type="password" autocomplete="current-password" /></div>
+          <div class="modal-actions">
+            <button class="btn btn-outline" id="mp-cancel">Huỷ</button>
+            <button class="btn btn-primary" id="mp-ok">Xác nhận</button>
+          </div>
+        </div>
+      </div>`;
+    const done = (v) => { closeModal(); resolve(v); };
+    $("#mp-cancel").addEventListener("click", () => done(null));
+    $("#mp-ok").addEventListener("click", () => done($("#mp-input").value || null));
+    $("#mp-input").addEventListener("keydown", (e) => e.key === "Enter" && done($("#mp-input").value || null));
+    $("#mp-input").focus();
+  });
+}
+async function myPw() {
+  if (SESSION_PW) return SESSION_PW;
+  const p = await askMyPassword();
+  if (p) SESSION_PW = p;
+  return p;
+}
 function genPassword(len = 8) {
   const chars = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   const arr = crypto.getRandomValues(new Uint32Array(len));
   return Array.from(arr, (n) => chars[n % chars.length]).join("");
 }
-function openAdminPasswordModal(username, main) {
+async function openAdminPasswordModal(username, main) {
   const u = USERS.find((x) => x.username === username);
   if (!u) return;
-  const isAuthAccount = u.password === "supabase-auth";
+  if (!DBX.remote) return toast("Tính năng này cần chế độ Supabase (SQL).", true);
+  if (u.password === "supabase-auth") return toast("Tài khoản đăng nhập qua email (Supabase Auth) không xem/đặt lại được ở đây.", true);
+
+  const mp = await myPw();
+  if (!mp) return;
+  let current = null, loadErr = "";
+  try {
+    current = (await pwApi({ action: "get", username: CURRENT_USER.username, password: mp, target: username })).pw_plain;
+  } catch (e) { loadErr = e.message; if (/xác thực/i.test(e.message)) SESSION_PW = null; }
+
   $("#modal-root").innerHTML = `
     <div class="modal-overlay" id="apw-overlay">
       <div class="modal">
         <h3>🔑 Mật khẩu tài khoản</h3>
         <p>Tài khoản: <b>${esc(u.name)}</b> (${esc(u.username)})</p>
-        ${isAuthAccount ? `
-          <p class="hint">Tài khoản này đăng nhập qua Supabase Auth bằng email nên không thể đặt lại mật khẩu từ đây.</p>
-          <div class="modal-actions"><button class="btn btn-outline" id="apw-cancel">Đóng</button></div>
-        ` : `
-          <div class="field">
-            <label>Mật khẩu hiện tại</label>
-            ${u.pw_plain ? `
-              <div style="display:flex;gap:6px">
-                <input id="apw-cur" type="password" value="${esc(u.pw_plain)}" readonly style="flex:1;font-family:var(--font-mono)" />
-                <button class="btn btn-outline btn-sm" id="apw-eye" type="button" title="Hiện / ẩn">👁</button>
-                <button class="btn btn-outline btn-sm" id="apw-cur-copy" type="button" title="Sao chép">📋</button>
-              </div>` : `<p class="hint">Chưa ghi nhận được — mật khẩu cũ chỉ lưu dạng băm. Mật khẩu sẽ hiện ở đây sau khi người dùng đăng nhập lại / đổi mật khẩu, hoặc bạn đặt mật khẩu mới bên dưới.</p>`}
-          </div>
-          <div class="field">
-            <label>Đặt mật khẩu mới <span style="font-weight:400;color:var(--pencil)">(tối thiểu 6 ký tự)</span></label>
+        <div class="field">
+          <label>Mật khẩu hiện tại</label>
+          ${loadErr ? `<p class="error-box">${esc(loadErr)}</p>` : current ? `
             <div style="display:flex;gap:6px">
-              <input id="apw-input" type="text" value="${genPassword()}" autocomplete="off" style="flex:1;font-family:var(--font-mono)" />
-              <button class="btn btn-outline btn-sm" id="apw-gen" type="button" title="Tạo ngẫu nhiên">🎲</button>
-              <button class="btn btn-outline btn-sm" id="apw-copy" type="button" title="Sao chép">📋</button>
-            </div>
+              <input id="apw-cur" type="password" value="${esc(current)}" readonly style="flex:1;font-family:var(--font-mono)" />
+              <button class="btn btn-outline btn-sm" id="apw-eye" type="button" title="Hiện / ẩn">👁</button>
+              <button class="btn btn-outline btn-sm" id="apw-cur-copy" type="button" title="Sao chép">📋</button>
+            </div>` : `<p class="hint">Chưa ghi nhận — mật khẩu cũ chỉ lưu dạng băm. Mật khẩu sẽ hiện ở đây sau khi người dùng đăng nhập lại / đổi mật khẩu, hoặc bạn đặt mật khẩu mới bên dưới.</p>`}
+        </div>
+        <div class="field">
+          <label>Đặt mật khẩu mới <span style="font-weight:400;color:var(--pencil)">(tối thiểu 6 ký tự)</span></label>
+          <div style="display:flex;gap:6px">
+            <input id="apw-input" type="text" value="${genPassword()}" autocomplete="off" style="flex:1;font-family:var(--font-mono)" />
+            <button class="btn btn-outline btn-sm" id="apw-gen" type="button" title="Tạo ngẫu nhiên">🎲</button>
+            <button class="btn btn-outline btn-sm" id="apw-copy" type="button" title="Sao chép">📋</button>
           </div>
-          <p id="apw-err" class="error-box hidden"></p>
-          <p id="apw-ok" class="hint hidden" style="color:var(--green,#16a34a);font-weight:700"></p>
-          <div class="modal-actions">
-            <button class="btn btn-outline" id="apw-cancel">Đóng</button>
-            <button class="btn btn-primary" id="apw-save">Đặt mật khẩu</button>
-          </div>
-        `}
+        </div>
+        <p id="apw-err" class="error-box hidden"></p>
+        <p id="apw-ok" class="hint hidden" style="color:var(--green,#16a34a);font-weight:700"></p>
+        <div class="modal-actions">
+          <button class="btn btn-outline" id="apw-cancel">Đóng</button>
+          <button class="btn btn-primary" id="apw-save">Đặt mật khẩu</button>
+        </div>
       </div>
     </div>`;
   $("#apw-overlay").addEventListener("click", (e) => { if (e.target.id === "apw-overlay") closeModal(); });
   $("#apw-cancel").addEventListener("click", closeModal);
-  if (isAuthAccount) return;
   if ($("#apw-eye")) {
     $("#apw-eye").addEventListener("click", () => { const i = $("#apw-cur"); i.type = i.type === "password" ? "text" : "password"; });
     $("#apw-cur-copy").addEventListener("click", async () => {
-      try { await navigator.clipboard.writeText(u.pw_plain); toast("Đã sao chép mật khẩu"); } catch (e) { toast("Không sao chép được", true); }
+      try { await navigator.clipboard.writeText(current); toast("Đã sao chép mật khẩu"); } catch (e) { toast("Không sao chép được", true); }
     });
   }
   $("#apw-gen").addEventListener("click", () => { $("#apw-input").value = genPassword(); });
@@ -3654,12 +3698,8 @@ function openAdminPasswordModal(username, main) {
     const btn = $("#apw-save");
     btn.disabled = true; btn.textContent = "Đang lưu…";
     try {
-      const updated = { ...u, password: await PW.hash(pw), pw_plain: pw };
-      try { await DBX.upsert("users", updated, "username"); }
-      catch (e0) { delete updated.pw_plain; await DBX.upsert("users", updated, "username"); toast("Chưa có cột pw_plain trong CSDL — chỉ đặt được mật khẩu, chưa lưu bản xem lại", true); }
-      const idx = USERS.findIndex((x) => x.username === username);
-      if (idx > -1) USERS[idx] = updated;
-      if (CURRENT_USER.username === username) CURRENT_USER = updated;
+      await pwApi({ action: "set", username: CURRENT_USER.username, password: SESSION_PW || mp, target: username, newPassword: pw });
+      try { await sync("users"); } catch (e) {}
       okEl.textContent = "✓ Đã đặt mật khẩu mới: " + pw + " — hãy gửi cho người dùng.";
       okEl.classList.remove("hidden");
       btn.textContent = "Đã lưu";
@@ -4970,14 +5010,12 @@ function renderChangePassword(main) {
       } else {
         if (!(await PW.verify(CURRENT_USER.password, cur))) throw new Error("Mật khẩu hiện tại không đúng.");
         const newHash = await PW.hash(pw1);
-        const updated = { ...CURRENT_USER, password: newHash, pw_plain: pw1 };
+        const updated = { ...CURRENT_USER, password: newHash };
         await DBX.remove("users", "username", CURRENT_USER.username);
         try { await DBX.insert("users", updated); }
-        catch (e1) {
-          const fb = { ...updated }; delete fb.session;
-          try { await DBX.insert("users", fb); }
-          catch (e2) { delete fb.pw_plain; delete updated.pw_plain; await DBX.insert("users", fb); }
-        }
+        catch (e1) { const fb = { ...updated }; delete fb.session; await DBX.insert("users", fb); }
+        SESSION_PW = pw1;
+        if (DBX.remote) pwApi({ action: "remember", username: CURRENT_USER.username, password: pw1 }).catch(() => {});
         CURRENT_USER.password = newHash;
         const idx = USERS.findIndex((u) => u.username === CURRENT_USER.username);
         if (idx > -1) USERS[idx] = updated;
