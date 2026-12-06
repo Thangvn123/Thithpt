@@ -2747,46 +2747,16 @@ function isOneDriveUrl(u) {
 }
 async function fetchOneDriveThumb(url) {
   const base = String(url).replace(/&amp;/g, "&").trim();
-  const noQuery = base.split("?")[0]; // bỏ ?width=...&height=... vì có thể làm API không nhận ra link
-  const variants = [...new Set([noQuery, base])];
-
-  // Ưu tiên gọi hàm phía máy chủ (Supabase Edge Function "onedrive-thumb") — không bị CORS/đăng nhập như trình duyệt
+  // Trình duyệt không gọi trực tiếp được API OneDrive (luôn 401/CORS) → chỉ dùng Supabase Edge Function "onedrive-thumb" chạy phía máy chủ
   try {
-    if (CONFIG.SUPABASE_URL && CONFIG.SUPABASE_ANON_KEY) {
-      const r = await fetch(CONFIG.SUPABASE_URL.replace(/\/+$/, "") + "/functions/v1/onedrive-thumb?url=" + encodeURIComponent(base), {
-        headers: { apikey: CONFIG.SUPABASE_ANON_KEY, Authorization: "Bearer " + CONFIG.SUPABASE_ANON_KEY },
-      });
-      const j = await r.json().catch(() => ({}));
-      if (j && j.thumb) return j.thumb;
-      console.warn("[OneDrive thumb] Edge Function:", r.status, j);
-    }
+    if (!CONFIG.SUPABASE_URL || !CONFIG.SUPABASE_ANON_KEY) return null;
+    const r = await fetch(CONFIG.SUPABASE_URL.replace(/\/+$/, "") + "/functions/v1/onedrive-thumb?url=" + encodeURIComponent(base), {
+      headers: { apikey: CONFIG.SUPABASE_ANON_KEY, Authorization: "Bearer " + CONFIG.SUPABASE_ANON_KEY },
+    });
+    const j = await r.json().catch(() => ({}));
+    if (j && j.thumb) return j.thumb;
+    console.warn("[OneDrive thumb] Không lấy được ảnh. HTTP " + r.status + " — " + (j.error || "") + "\n" + (Array.isArray(j.debug) ? j.debug.join("\n") : ""));
   } catch (e) { console.warn("[OneDrive thumb] Không gọi được Edge Function (chưa triển khai?):", e.message); }
-
-  const enc = (u) => "u!" + btoa(unescape(encodeURIComponent(u))).replace(/=+$/, "").replace(/\//g, "_").replace(/\+/g, "-");
-  for (const u of variants) {
-    const hosts = ["https://api.onedrive.com/v1.0/shares/", "https://my.microsoftpersonalcontent.com/_api/v2.0/shares/"];
-    for (const h of hosts) {
-      try {
-        const api = h + enc(u) + "/driveItem?$expand=thumbnails";
-        const ctl = new AbortController();
-        const to = setTimeout(() => ctl.abort(), 10000);
-        const r = await fetch(api, { signal: ctl.signal });
-        clearTimeout(to);
-        if (!r.ok) { console.warn("[OneDrive thumb] HTTP " + r.status + " — " + api); continue; }
-        const j = await r.json();
-        const t = j && j.thumbnails && j.thumbnails[0];
-        const tUrl = t && ((t.large && t.large.url) || (t.medium && t.medium.url) || (t.small && t.small.url));
-        if (!tUrl) { console.warn("[OneDrive thumb] Không có thumbnail trong phản hồi:", j); continue; }
-        try {
-          const ir = await fetch(tUrl);
-          const blob = await ir.blob();
-          const d = await new Promise((res) => compressImageFile(new File([blob], "thumb.jpg", { type: blob.type || "image/jpeg" }), res, 640));
-          if (d) return d;
-        } catch (e) { /* bị CORS → dùng link ảnh trực tiếp */ }
-        return tUrl;
-      } catch (e) { console.warn("[OneDrive thumb] Lỗi:", e.message, "(thường là bị CORS/chặn mạng)"); }
-    }
-  }
   return null;
 }
 
@@ -2795,11 +2765,13 @@ async function fetchOneDriveThumb(url) {
    - Nếu người mở là admin thì lưu luôn vào cơ sở dữ liệu → các lần sau và mọi người đều thấy ngay, không cần lấy lại. */
 const _odTried = new Set();
 async function backfillOneDriveThumbs() {
-  const todo = (LESSONS || []).filter((l) => !l.thumb && l.videoUrl && isOneDriveUrl(l.videoUrl) && !_odTried.has(l.id));
+  const failKey = (id) => "od_thumb_fail_" + id;
+  const recentlyFailed = (id) => { try { return Date.now() - (+localStorage.getItem(failKey(id)) || 0) < 24 * 3600 * 1000; } catch (e) { return false; } };
+  const todo = (LESSONS || []).filter((l) => !l.thumb && l.videoUrl && isOneDriveUrl(l.videoUrl) && !_odTried.has(l.id) && !recentlyFailed(l.id));
   for (const ls of todo) {
     _odTried.add(ls.id);
     const t = await fetchOneDriveThumb(ls.videoUrl);
-    if (!t) continue;
+    if (!t) { try { localStorage.setItem(failKey(ls.id), String(Date.now())); } catch (e) {} continue; }
     ls.thumb = t;
     document.querySelectorAll('[data-lesson="' + ls.id + '"] .thumb').forEach((box) => {
       const fb = box.querySelector(".thumb-fallback");
