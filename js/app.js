@@ -1811,7 +1811,7 @@ async function renderLessonsAsync(main, filter) {
   const lessonCard = (ls, idx) => `
     <div class="card hoverable lesson-card ${watched.has(ls.id) ? "is-watched" : ""}" data-lesson="${ls.id}" style="cursor:pointer">
       <div class="thumb">
-        ${lessonThumb(ls) ? `<img src="${lessonThumb(ls)}" alt="" loading="lazy" onerror="this.remove()" />` : `<div class="thumb-fallback">🎬</div>`}
+        ${lessonThumb(ls) ? `<img src="${lessonThumb(ls)}" alt="" loading="lazy" onerror="this.remove()" />` : `<div class="thumb-fallback"><span class="tf-subject">${esc(ls.subject || "")}</span><span class="tf-title">${esc(ls.lesson || ls.title || "")}</span></div>`}
         <div class="play-badge">▶</div>
         <span class="thumb-order">${idx + 1}</span>
         ${watched.has(ls.id) ? `<span class="watched-badge">✓ Đã xem</span>` : ""}
@@ -2746,28 +2746,48 @@ function isOneDriveUrl(u) {
   return /^https?:\/\/(1drv\.ms|onedrive\.live\.com|[\w-]+\.sharepoint\.com|[\w-]+-my\.sharepoint\.com)\//i.test(String(u || ""));
 }
 async function fetchOneDriveThumb(url) {
+  const base = String(url).replace(/&amp;/g, "&").trim();
+  const noQuery = base.split("?")[0]; // bỏ ?width=...&height=... vì có thể làm API không nhận ra link
+  const variants = [...new Set([noQuery, base])];
+
+  // Ưu tiên gọi hàm phía máy chủ (Supabase Edge Function "onedrive-thumb") — không bị CORS/đăng nhập như trình duyệt
   try {
-    const clean = String(url).replace(/&amp;/g, "&").trim();
-    const b64 = btoa(unescape(encodeURIComponent(clean))).replace(/=+$/, "").replace(/\//g, "_").replace(/\+/g, "-");
-    const api = "https://api.onedrive.com/v1.0/shares/u!" + b64 + "/driveItem?$expand=thumbnails&select=id,name,thumbnails";
-    const ctl = new AbortController();
-    const to = setTimeout(() => ctl.abort(), 10000);
-    const r = await fetch(api, { signal: ctl.signal });
-    clearTimeout(to);
-    if (!r.ok) return null;
-    const j = await r.json();
-    const t = j && j.thumbnails && j.thumbnails[0];
-    const tUrl = t && ((t.large && t.large.url) || (t.medium && t.medium.url) || (t.small && t.small.url));
-    if (!tUrl) return null;
-    // Tải ảnh về và nén thành dataURL để lưu cố định (link ảnh của OneDrive có thể hết hạn)
-    try {
-      const ir = await fetch(tUrl);
-      const blob = await ir.blob();
-      const d = await new Promise((res) => compressImageFile(new File([blob], "thumb.jpg", { type: blob.type || "image/jpeg" }), res, 640));
-      if (d) return d;
-    } catch (e) { /* bị CORS → dùng link trực tiếp */ }
-    return tUrl;
-  } catch (e) { return null; }
+    if (CONFIG.SUPABASE_URL && CONFIG.SUPABASE_ANON_KEY) {
+      const r = await fetch(CONFIG.SUPABASE_URL.replace(/\/+$/, "") + "/functions/v1/onedrive-thumb?url=" + encodeURIComponent(base), {
+        headers: { apikey: CONFIG.SUPABASE_ANON_KEY, Authorization: "Bearer " + CONFIG.SUPABASE_ANON_KEY },
+      });
+      const j = await r.json().catch(() => ({}));
+      if (j && j.thumb) return j.thumb;
+      console.warn("[OneDrive thumb] Edge Function:", r.status, j);
+    }
+  } catch (e) { console.warn("[OneDrive thumb] Không gọi được Edge Function (chưa triển khai?):", e.message); }
+
+  const enc = (u) => "u!" + btoa(unescape(encodeURIComponent(u))).replace(/=+$/, "").replace(/\//g, "_").replace(/\+/g, "-");
+  for (const u of variants) {
+    const hosts = ["https://api.onedrive.com/v1.0/shares/", "https://my.microsoftpersonalcontent.com/_api/v2.0/shares/"];
+    for (const h of hosts) {
+      try {
+        const api = h + enc(u) + "/driveItem?$expand=thumbnails";
+        const ctl = new AbortController();
+        const to = setTimeout(() => ctl.abort(), 10000);
+        const r = await fetch(api, { signal: ctl.signal });
+        clearTimeout(to);
+        if (!r.ok) { console.warn("[OneDrive thumb] HTTP " + r.status + " — " + api); continue; }
+        const j = await r.json();
+        const t = j && j.thumbnails && j.thumbnails[0];
+        const tUrl = t && ((t.large && t.large.url) || (t.medium && t.medium.url) || (t.small && t.small.url));
+        if (!tUrl) { console.warn("[OneDrive thumb] Không có thumbnail trong phản hồi:", j); continue; }
+        try {
+          const ir = await fetch(tUrl);
+          const blob = await ir.blob();
+          const d = await new Promise((res) => compressImageFile(new File([blob], "thumb.jpg", { type: blob.type || "image/jpeg" }), res, 640));
+          if (d) return d;
+        } catch (e) { /* bị CORS → dùng link ảnh trực tiếp */ }
+        return tUrl;
+      } catch (e) { console.warn("[OneDrive thumb] Lỗi:", e.message, "(thường là bị CORS/chặn mạng)"); }
+    }
+  }
+  return null;
 }
 
 /* Bổ sung ảnh bìa cho các bài giảng CŨ dùng link OneDrive mà chưa có ảnh.
@@ -2799,6 +2819,12 @@ async function backfillOneDriveThumbs() {
       } catch (e) { console.warn("Không lưu được ảnh bìa cho bài giảng:", e.message); }
     }
   }
+}
+
+/* Chụp ảnh bìa từ file video trên máy (KHÔNG tải video lên, không giới hạn dung lượng) */
+function thumbFromLocalVideo(file, cb) {
+  const u = URL.createObjectURL(file);
+  captureVideoFrame(u, (t) => { URL.revokeObjectURL(u); cb(t); });
 }
 
 /* Tự lấy ảnh bìa từ video YouTube của bài giảng */
@@ -2996,10 +3022,11 @@ function renderUploadLesson(box) {
       </div>
 
       <div class="field">
-        <label>Ảnh bìa (thumbnail) <span style="font-weight:400;color:var(--pencil)">(video YouTube tự có sẵn, video tải file tự chụp khung hình — link OneDrive/Drive/khác thì hãy tải ảnh bìa lên ở đây)</span></label>
+        <label>Ảnh bìa (thumbnail) <span style="font-weight:400;color:var(--pencil)">(video YouTube tự có sẵn, video tải file tự chụp khung hình — link OneDrive/Drive/khác thì tải ảnh lên hoặc chọn file video trên máy để chụp khung hình)</span></label>
         <div id="thumb-status"></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <label class="btn btn-outline btn-sm">🖼 Tải ảnh bìa<input type="file" accept="image/*" id="ls-thumb-file" class="hidden" /></label>
+          <label class="btn btn-outline btn-sm">🎞 Chụp từ file video trên máy<input type="file" accept="video/*" id="ls-thumb-video" class="hidden" /></label>
           <button type="button" class="btn btn-ghost btn-sm hidden" id="ls-thumb-del">Xóa ảnh bìa</button>
         </div>
       </div>
@@ -3052,6 +3079,16 @@ function renderUploadLesson(box) {
     if (t && !LESSON_DRAFT.thumbManual) LESSON_DRAFT.thumb = t;
     showThumb();
     if (!t) $("#thumb-status").innerHTML = '<p class="hint">Không tự lấy được ảnh bìa từ link này (link có thể ở chế độ riêng tư). Hãy bấm "Tải ảnh bìa" bên dưới.</p>';
+  });
+  $("#ls-thumb-video").addEventListener("change", (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!f) return;
+    $("#thumb-status").innerHTML = '<p class="hint">Đang chụp khung hình…</p>';
+    thumbFromLocalVideo(f, (t) => {
+      if (!t) { showThumb(); return err("Không chụp được khung hình từ file video này."); }
+      LESSON_DRAFT.thumb = t; LESSON_DRAFT.thumbManual = true; showThumb();
+    });
   });
   $("#ls-thumb-del").addEventListener("click", () => {
     LESSON_DRAFT.thumb = null;
@@ -4911,6 +4948,7 @@ function renderEditLesson(main, lessonId) {
           <div id="el-thumb-status"></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <label class="btn btn-outline btn-sm">🖼 ${ls.thumb ? "Đổi ảnh bìa" : "Tải ảnh bìa"}<input type="file" accept="image/*" id="el-thumb-file" class="hidden" /></label>
+            <label class="btn btn-outline btn-sm">🎞 Chụp từ file video trên máy<input type="file" accept="video/*" id="el-thumb-video" class="hidden" /></label>
             <button type="button" class="btn btn-ghost btn-sm ${ls.thumb ? "" : "hidden"}" id="el-thumb-del">Xóa ảnh bìa</button>
           </div>
         </div>
@@ -4951,6 +4989,12 @@ function renderEditLesson(main, lessonId) {
     const f = e.target.files && e.target.files[0];
     if (!f) return;
     compressImageFile(f, (d) => { if (d) { draft.thumb = d; showElThumb(); } });
+  });
+  $("#el-thumb-video").addEventListener("change", (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!f) return;
+    thumbFromLocalVideo(f, (t) => { if (t) { draft.thumb = t; showElThumb(); } else err("Không chụp được khung hình từ file video này."); });
   });
   $("#el-thumb-del").addEventListener("click", () => { draft.thumb = null; showElThumb(); });
 
