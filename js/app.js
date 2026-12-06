@@ -1695,6 +1695,7 @@ const LESSON_CATEGORIES = [
 function renderLessons(main, filter) {
   if (window.StudyLock && StudyLock.guard(main)) return; // bị chặn do lâu không học
   renderLessonsAsync(main, filter);
+  setTimeout(backfillOneDriveThumbs, 300); // bài giảng cũ (link OneDrive) chưa có ảnh bìa → tự bổ sung
 }
 async function renderLessonsAsync(main, filter) {
   if (filter === undefined) {
@@ -1810,7 +1811,7 @@ async function renderLessonsAsync(main, filter) {
   const lessonCard = (ls, idx) => `
     <div class="card hoverable lesson-card ${watched.has(ls.id) ? "is-watched" : ""}" data-lesson="${ls.id}" style="cursor:pointer">
       <div class="thumb">
-        ${lessonThumb(ls) ? `<img src="${lessonThumb(ls)}" alt="" loading="lazy" onerror="this.remove()" />` : ""}
+        ${lessonThumb(ls) ? `<img src="${lessonThumb(ls)}" alt="" loading="lazy" onerror="this.remove()" />` : `<div class="thumb-fallback">🎬</div>`}
         <div class="play-badge">▶</div>
         <span class="thumb-order">${idx + 1}</span>
         ${watched.has(ls.id) ? `<span class="watched-badge">✓ Đã xem</span>` : ""}
@@ -2739,6 +2740,67 @@ function captureVideoFrame(dataUrl, cb) {
   setTimeout(() => finish(null), 8000);
 }
 
+/* Tự lấy ảnh bìa cho link OneDrive / SharePoint chia sẻ công khai qua API shares của OneDrive.
+   Trả về dataURL (đã nén) hoặc null nếu không lấy được (link riêng tư, bị chặn CORS…). */
+function isOneDriveUrl(u) {
+  return /^https?:\/\/(1drv\.ms|onedrive\.live\.com|[\w-]+\.sharepoint\.com|[\w-]+-my\.sharepoint\.com)\//i.test(String(u || ""));
+}
+async function fetchOneDriveThumb(url) {
+  try {
+    const clean = String(url).replace(/&amp;/g, "&").trim();
+    const b64 = btoa(unescape(encodeURIComponent(clean))).replace(/=+$/, "").replace(/\//g, "_").replace(/\+/g, "-");
+    const api = "https://api.onedrive.com/v1.0/shares/u!" + b64 + "/driveItem?$expand=thumbnails&select=id,name,thumbnails";
+    const ctl = new AbortController();
+    const to = setTimeout(() => ctl.abort(), 10000);
+    const r = await fetch(api, { signal: ctl.signal });
+    clearTimeout(to);
+    if (!r.ok) return null;
+    const j = await r.json();
+    const t = j && j.thumbnails && j.thumbnails[0];
+    const tUrl = t && ((t.large && t.large.url) || (t.medium && t.medium.url) || (t.small && t.small.url));
+    if (!tUrl) return null;
+    // Tải ảnh về và nén thành dataURL để lưu cố định (link ảnh của OneDrive có thể hết hạn)
+    try {
+      const ir = await fetch(tUrl);
+      const blob = await ir.blob();
+      const d = await new Promise((res) => compressImageFile(new File([blob], "thumb.jpg", { type: blob.type || "image/jpeg" }), res, 640));
+      if (d) return d;
+    } catch (e) { /* bị CORS → dùng link trực tiếp */ }
+    return tUrl;
+  } catch (e) { return null; }
+}
+
+/* Bổ sung ảnh bìa cho các bài giảng CŨ dùng link OneDrive mà chưa có ảnh.
+   - Ai mở trang cũng thấy ảnh hiện dần (lưu tạm trong bộ nhớ).
+   - Nếu người mở là admin thì lưu luôn vào cơ sở dữ liệu → các lần sau và mọi người đều thấy ngay, không cần lấy lại. */
+const _odTried = new Set();
+async function backfillOneDriveThumbs() {
+  const todo = (LESSONS || []).filter((l) => !l.thumb && l.videoUrl && isOneDriveUrl(l.videoUrl) && !_odTried.has(l.id));
+  for (const ls of todo) {
+    _odTried.add(ls.id);
+    const t = await fetchOneDriveThumb(ls.videoUrl);
+    if (!t) continue;
+    ls.thumb = t;
+    document.querySelectorAll('[data-lesson="' + ls.id + '"] .thumb').forEach((box) => {
+      const fb = box.querySelector(".thumb-fallback");
+      if (fb) fb.remove();
+      if (!box.querySelector("img")) {
+        const im = document.createElement("img");
+        im.alt = ""; im.src = t;
+        im.onerror = () => im.remove();
+        box.prepend(im);
+      }
+    });
+    if (CURRENT_USER && CURRENT_USER.role === "admin") {
+      try {
+        const row = lessonToRow(ls);
+        delete row.video_data; // chỉ cập nhật ảnh bìa, không đụng tới dữ liệu video
+        await DBX.upsert("lessons", row, "id");
+      } catch (e) { console.warn("Không lưu được ảnh bìa cho bài giảng:", e.message); }
+    }
+  }
+}
+
 /* Tự lấy ảnh bìa từ video YouTube của bài giảng */
 function lessonThumb(ls) {
   if (ls.thumb) return ls.thumb;
@@ -2934,7 +2996,7 @@ function renderUploadLesson(box) {
       </div>
 
       <div class="field">
-        <label>Ảnh bìa (thumbnail) <span style="font-weight:400;color:var(--pencil)">(tùy chọn — video YouTube tự có sẵn, video tải file tự chụp khung hình)</span></label>
+        <label>Ảnh bìa (thumbnail) <span style="font-weight:400;color:var(--pencil)">(video YouTube tự có sẵn, video tải file tự chụp khung hình — link OneDrive/Drive/khác thì hãy tải ảnh bìa lên ở đây)</span></label>
         <div id="thumb-status"></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <label class="btn btn-outline btn-sm">🖼 Tải ảnh bìa<input type="file" accept="image/*" id="ls-thumb-file" class="hidden" /></label>
@@ -2981,6 +3043,15 @@ function renderUploadLesson(box) {
       LESSON_DRAFT.thumbManual = true;
       showThumb();
     });
+  });
+  $("#ls-video-url").addEventListener("change", async (e) => {
+    const u = e.target.value.trim().replace(/&amp;/g, "&");
+    if (!isOneDriveUrl(u) || LESSON_DRAFT.thumbManual) return;
+    $("#thumb-status").innerHTML = '<p class="hint">Đang lấy ảnh bìa từ OneDrive…</p>';
+    const t = await fetchOneDriveThumb(u);
+    if (t && !LESSON_DRAFT.thumbManual) LESSON_DRAFT.thumb = t;
+    showThumb();
+    if (!t) $("#thumb-status").innerHTML = '<p class="hint">Không tự lấy được ảnh bìa từ link này (link có thể ở chế độ riêng tư). Hãy bấm "Tải ảnh bìa" bên dưới.</p>';
   });
   $("#ls-thumb-del").addEventListener("click", () => {
     LESSON_DRAFT.thumb = null;
@@ -3068,7 +3139,7 @@ function renderUploadLesson(box) {
     const chapter = $("#ls-chapter").value.trim();
     const lessonName = $("#ls-lesson").value.trim();
 
-    const url = $("#ls-video-url").value.trim();
+    const url = $("#ls-video-url").value.trim().replace(/&amp;/g, "&");
     if (url) {
       const yt = toYouTubeEmbed(url);
       const stm = url.match(/streamable\.com\/(?:e\/)?([\w]+)/i);
@@ -3079,6 +3150,14 @@ function renderUploadLesson(box) {
     }
     if (!LESSON_DRAFT.videoType && LESSON_DRAFT.docs.length === 0) {
       return err("Bài giảng cần ít nhất một video hoặc một tài liệu.");
+    }
+
+    if (!LESSON_DRAFT.thumb && isOneDriveUrl(LESSON_DRAFT.videoUrl)) {
+      const sb = $("#save-lesson-btn");
+      if (sb) { sb.disabled = true; sb.textContent = "Đang lấy ảnh bìa…"; }
+      const t = await fetchOneDriveThumb(LESSON_DRAFT.videoUrl);
+      if (t) LESSON_DRAFT.thumb = t;
+      if (sb) sb.disabled = false;
     }
 
     const lesson = {
@@ -4918,7 +4997,7 @@ function renderEditLesson(main, lessonId) {
     if (!title) return err("Tên bài giảng không được để trống.");
 
     // Xử lý video: link mới thay thế, để trống thì giữ video cũ
-    const url = $("#el-video-url").value.trim();
+    const url = $("#el-video-url").value.trim().replace(/&amp;/g, "&");
     if (url) {
       const yt = toYouTubeEmbed(url);
       const stm = url.match(/streamable\.com\/(?:e\/)?([\w]+)/i);
@@ -4928,6 +5007,10 @@ function renderEditLesson(main, lessonId) {
       else { draft.videoType = "youtube"; draft.videoUrl = url; draft.videoData = null; }
     }
     if (!draft.videoType && draft.docs.length === 0) return err("Bài giảng cần ít nhất một video hoặc một tài liệu.");
+    if (!draft.thumb && isOneDriveUrl(draft.videoUrl)) {
+      const t = await fetchOneDriveThumb(draft.videoUrl);
+      if (t) draft.thumb = t;
+    }
 
     const updated = {
       ...ls,
